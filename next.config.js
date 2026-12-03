@@ -37,6 +37,14 @@ const nextConfig = {
             key: "Referrer-Policy",
             value: "strict-origin-when-cross-origin",
           },
+          ...(process.env.POH_PREVIEW_MODE === "true"
+            ? [
+                {
+                  key: "X-Robots-Tag",
+                  value: "noindex, nofollow",
+                },
+              ]
+            : []),
         ],
       },
     ];

@@ -1,0 +1,25 @@
+# Isolated fork preview only; never copy into an upstream production deploy.
+[build]
+  command = "node preview-build.cjs"
+  publish = ".next"
+
+[build.environment]
+  NODE_VERSION = "22.22.1"
+  YARN_VERSION = "1.22.22"
+  POH_PREVIEW_MODE = "true"
+  CIRCLE_NODE_TOTAL = "2"
+
+# preview-build.cjs creates this empty directory before function discovery.
+# The Next adapter writes its SSR handler separately under .netlify/functions-internal.
+[functions]
+  directory = "netlify/preview-functions"
+
+[[plugins]]
+  package = "@netlify/plugin-nextjs"
+
+# Static-response coverage. The preview-only next.config.js adds the same
+# response header to Next routes when POH_PREVIEW_MODE is enabled.
+[[headers]]
+  for = "/*"
+  [headers.values]
+    X-Robots-Tag = "noindex, nofollow"

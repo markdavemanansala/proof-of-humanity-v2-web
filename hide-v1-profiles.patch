@@ -1,0 +1,2760 @@
+diff --git a/CONTRIBUTING.md b/CONTRIBUTING.md
+index 07efe6f60fbbc0ff571025e6e157d0f90d2195f2..553f60483ecaeab2bd72fc42b64ac49cb6521cc6 100644
+--- a/CONTRIBUTING.md
++++ b/CONTRIBUTING.md
+@@ -51,6 +51,7 @@
+ Run the focused checks before opening a PR:
+ 
+ ```bash
++yarn run test
+ yarn run typecheck
+ yarn run lint
+ yarn run check
+@@ -59,6 +60,8 @@ yarn run build
+ 
+ `yarn run check` runs the TypeScript and lint checks together. `yarn run build` catches route and production build errors that may not appear during development.
+ 
++`yarn run test` runs the profile visibility and pagination regression fixtures without live subgraphs, wallet access or production credentials.
++
+ GitHub Actions remains the source of truth for CI. Locally, `yarn run check && yarn run build` is the matching pre-merge verification flow.
+ 
+ ### Formatting
+diff --git a/package.json b/package.json
+index 026239dfdabbf5c793d970374fd899933eb7f7d1..21a099a5eac43294ebdcf0473a7da94b005224ae 100644
+--- a/package.json
++++ b/package.json
+@@ -73,6 +73,7 @@
+     "wagmi": "wagmi generate",
+     "format": "prettier --write .",
+     "format:check": "prettier --check .",
++    "test": "node --test tests/*.test.cjs",
+     "typecheck": "tsc --noEmit",
+     "lint": "next lint",
+     "deadcode": "knip",
+diff --git a/src/app/[pohid]/(profile)/page.tsx b/src/app/[pohid]/(profile)/page.tsx
+index e938180b55499ccb1325cd628cf9987cb3bd1807..2b4cff6952095296ee037973a144b2fa6eea87d8 100644
+--- a/src/app/[pohid]/(profile)/page.tsx
++++ b/src/app/[pohid]/(profile)/page.tsx
+@@ -2,6 +2,7 @@ import Image from "next/image";
+ import { Suspense } from "react";
+ import CopyButton from "components/CopyButton";
+ import InviteHumansBanner from "components/Integrations/Referral/InviteHumansBanner";
++import { getProfileVisibility } from "data/profileVisibility";
+ import { machinifyId, prettifyId } from "utils/identifier";
+ import { TimelineHistorySectionSkeleton } from "../[chain]/[request]/TimelineSection";
+ import ProfileActionsLoading from "../ProfileActionsLoading";
+@@ -9,12 +10,19 @@ import ProfileActionsSection from "../ProfileActionsSection";
+ import ProfileSummaryLoading from "../ProfileSummaryLoading";
+ import ProfileSummarySection from "../ProfileSummarySection";
+ import ProfileTimelineSection from "../ProfileTimelineSection";
++import ProfileVisibilityNotice, {
++  getProfileVisibilityMetadata,
++} from "../ProfileVisibilityNotice";
+ import { getProfileBaseData } from "../profilePageData";
+ 
+ interface PageProps {
+   params: Promise<{ pohid: string }>;
+ }
+ 
++export async function generateMetadata({ params }: PageProps) {
++  return getProfileVisibilityMetadata((await params).pohid);
++}
++
+ async function ProfileReferralBanner({ pohId }: { pohId: `0x${string}` }) {
+   const { claimedRegistration } = await getProfileBaseData(pohId);
+ 
+@@ -34,6 +42,10 @@ async function Profile({ params }: PageProps) {
+ 
+   if (!pohId) return <>Not found</>;
+ 
++  const visibility = await getProfileVisibility(pohId);
++  if (visibility !== "visible")
++    return <ProfileVisibilityNotice pohId={pohId} visibility={visibility} />;
++
+   const displayId = prettifyId(pohId);
+ 
+   return (
+diff --git a/src/app/[pohid]/[chain]/[request]/page.tsx b/src/app/[pohid]/[chain]/[request]/page.tsx
+index 32ddb56b512cd113d5835bc2a24bcacdcc2e99d1..87c9b9c49b2f273346b4b10be5d59dd564d8c1dd 100644
+--- a/src/app/[pohid]/[chain]/[request]/page.tsx
++++ b/src/app/[pohid]/[chain]/[request]/page.tsx
+@@ -3,6 +3,7 @@ import { SubgraphUnavailableError, isAnySubgraphAlive } from "data/chainQuery";
+ import { getContractData } from "data/contract";
+ import { getArbitrationCost } from "data/costs";
+ import { getHumanityEvents } from "data/humanityEvents";
++import { getProfileVisibility } from "data/profileVisibility";
+ import {
+   getHistoricalWinnerClaim,
+   getOffChainVouches,
+@@ -33,6 +34,9 @@ import {
+ import RequestPunishedVouchNotice from "components/RequestPunishedVouchNotice";
+ import DegradedRequestPage from "./DegradedRequestPage";
+ import { RequestNotFoundCard } from "./RequestErrorState";
++import ProfileVisibilityNotice, {
++  getProfileVisibilityMetadata,
++} from "../../ProfileVisibilityNotice";
+ 
+ const ContractMetadataUnavailableNotice = () => (
+   <div className="bg-lightOrange border-orange text-secondaryText mb-4 rounded border px-4 py-3 text-center text-sm font-normal leading-6">
+@@ -45,13 +49,24 @@ interface PageProps {
+   params: Promise<{ pohid: string; chain: string; request: string }>;
+ }
+ 
++export async function generateMetadata({ params }: PageProps) {
++  return getProfileVisibilityMetadata((await params).pohid);
++}
++
+ export default async function Request({ params }: PageProps) {
+   const { pohid, chain: chainParam, request: requestParam } = await params;
+   const chain = paramToChain(chainParam);
+ 
+   if (!chain) throw new Error("unsupported chain");
+ 
+-  const pohId = machinifyId(pohid)!;
++  const pohId = machinifyId(pohid);
++  if (!pohId) return <RequestNotFoundCard chainName={chain.name} />;
++
++  // Guard before fetching identity evidence or rendering an outage fallback.
++  const visibility = await getProfileVisibility(pohId);
++  if (visibility !== "visible")
++    return <ProfileVisibilityNotice pohId={pohId} visibility={visibility} />;
++
+   const debugContext = {
+     pohId,
+     chainId: chain.id,
+diff --git a/src/app/[pohid]/claim/Info.tsx b/src/app/[pohid]/claim/Info.tsx
+index a1b600b085f047d6bacd63eda1a89b56240b999c..19401df571c39f4a836900245a5cf348c2295543 100644
+--- a/src/app/[pohid]/claim/Info.tsx
++++ b/src/app/[pohid]/claim/Info.tsx
+@@ -208,16 +208,18 @@ function Info({
+           {recoverMode === true && !isRecovery && (
+             <div className="border-orange text-secondaryText ml-2 mt-4 border-l-2 p-4 text-sm leading-6">
+               <p className="mb-3">
+-                To recover a Humanity ID, open the profile you previously
+-                registered and start the claim from there. Coming from PoH v1
+-                and registering on v2 for the first time? You can either:{" "}
++                To recover a Humanity ID, open your previous profile link and
++                choose Claim Humanity, or Check claim options for a legacy
++                profile. Legacy identity details are hidden, but the claim page
++                remains available. Coming from PoH v1 and registering on v2 for
++                the first time? You can either:{" "}
+                 <strong className="font-semibold">(a)</strong> claim your past
+                 (v1) profile, or <strong className="font-semibold">(b)</strong>{" "}
+                 register on the current interface (v2) with your previously
+                 used, or new wallet. Simultaneous submissions are not allowed.
+               </p>
+               <p className="mb-3">
+-                Click on your profile&apos;s PoH ID and select the relevant
++                For a v2 profile, click on its PoH ID and select the relevant
+                 option:
+               </p>
+               <ul className="list-disc space-y-2 pl-5">
+diff --git a/src/app/[pohid]/claim/page.tsx b/src/app/[pohid]/claim/page.tsx
+index e6fea6009986ec5c6bbbb167fc6e413f5ef5f194..af28930783bcaec6b3fe3df6437d966ea4e48b64 100644
+--- a/src/app/[pohid]/claim/page.tsx
++++ b/src/app/[pohid]/claim/page.tsx
+@@ -1,16 +1,27 @@
+ import { supportedChains } from "config/chains";
+ import { getContractDataAllChains } from "data/contract";
+ import { getHumanityData } from "data/humanity";
++import { getProfileVisibility } from "data/profileVisibility";
+ import { getRegistrationData } from "data/registration";
++import TimeAgo from "components/TimeAgo";
++import Link from "next/link";
+ import { redirect, RedirectType } from "next/navigation";
+ import { machinifyId } from "utils/identifier";
+ import { Hash } from "viem";
+ import FormLoader from "./FormLoader";
++import ProfileVisibilityNotice, {
++  getProfileVisibilityMetadata,
++} from "../ProfileVisibilityNotice";
++import RetryButton from "../RetryButton";
+ 
+ interface PageProps {
+   params: Promise<{ pohid: string }>;
+ }
+ 
++export async function generateMetadata({ params }: PageProps) {
++  return getProfileVisibilityMetadata((await params).pohid);
++}
++
+ export default async function Claim({ params }: PageProps) {
+   const { pohid } = await params;
+   if (!machinifyId(pohid)) {
+@@ -47,6 +58,31 @@ export default async function Claim({ params }: PageProps) {
+       : undefined;
+ 
+   if (registrationChain && registrationContractData && !renewal) {
++    const pohId = machinifyId(pohid) as Hash;
++    const visibility = await getProfileVisibility(pohId);
++    if (visibility === "unknown")
++      return <ProfileVisibilityNotice pohId={pohId} visibility="unknown" />;
++    if (visibility === "hidden") {
++      const renewalAvailableAt =
++        +registrationData[registrationChain.id]!.expirationTime -
++        +registrationContractData.renewalPeriodDuration;
++
++      return (
++        <div className="content paper-inset flex max-w-[800px] flex-col items-center px-4 py-12 text-center sm:px-8 lg:px-10">
++          <h1 className="text-primaryText text-xl font-semibold">
++            This Humanity ID already has an active registration
++          </h1>
++          <p className="text-secondaryText mt-3 max-w-xl text-sm leading-6">
++            A new claim is not available while this registration is active.
++            Renewal becomes available <TimeAgo time={renewalAvailableAt} />.
++          </p>
++          <RetryButton label="Check again" className="btn-primary mt-6" />
++          <Link className="mt-4 text-sm text-peach underline" href="/">
++            Back to the registry
++          </Link>
++        </div>
++      );
++    }
+     redirect(`/${pohid}`, RedirectType.replace);
+   }
+ 
+diff --git a/src/components/Request/Grid.tsx b/src/components/Request/Grid.tsx
+index 3d9588d043598e8becb6e2d95f860cffc6186bc9..26d3e3bbb8d80db1582085a754ce21e134aef4a9 100644
+--- a/src/components/Request/Grid.tsx
++++ b/src/components/Request/Grid.tsx
+@@ -15,21 +15,21 @@ import {
+   supportedChains,
+ } from "config/chains";
+ import { getContractDataAllChains } from "data/contract";
++import { getCrossChainRequestSearchFilter } from "data/requestSearch";
+ import {
+   getFilteredRequestsInitData,
+   getRequestsInitData,
+   getRequestsLoadingPromises,
+   PROFILES_DISPLAY_REQUIRED_REQS,
+ } from "data/request";
+-import { useEffect, useState } from "react";
++import { useEffect, useRef, useState } from "react";
+ import ChainLogo from "components/ChainLogo";
+ import DropdownItem from "components/Dropdown/Item";
+ import Dropdown from "components/Dropdown/Menu";
+ import SearchBar from "components/SearchBar";
+ import StatusIcon from "components/StatusIcon";
+-import { RequestsQuery } from "generated/graphql";
++import { Request_Filter, RequestsQuery } from "generated/graphql";
+ import { useLoading } from "hooks/useLoading";
+-import { getRequestSearchFilter } from "utils/requestSearch";
+ import {
+   getStatus,
+   RequestStatus,
+@@ -209,13 +209,37 @@ function RequestsGrid() {
+   }, [searchQuery]);
+ 
+   const [hasMore, setHasMore] = useState(true);
++  // Enrichment can add extra requests to a display stack. Only primary query
++  // rows advance its pagination offset.
++  const pageOffsets = useRef<Partial<Record<SupportedChainId, number>>>({});
++  const requestGeneration = useRef(0);
++  const searchLookup = useRef<{
++    query: string;
++    controller: AbortController;
++    result: ReturnType<typeof getCrossChainRequestSearchFilter>;
++  } | null>(null);
++  const loadSearchFilter = (search: string, retry: boolean) => {
++    const query = search.trim();
++    if (
++      !searchLookup.current ||
++      searchLookup.current.query !== query ||
++      retry
++    ) {
++      searchLookup.current?.controller.abort();
++      const controller = new AbortController();
++      searchLookup.current = {
++        query,
++        controller,
++        result: getCrossChainRequestSearchFilter(query, controller.signal),
++      };
++    }
++    return searchLookup.current.result;
++  };
+   // a chain whose raw page came back full probably has a next page;
+   // all pages short of the raw batch size means the backend is exhausted
+-  const anyFullPage = (
+-    stacks: Partial<Record<SupportedChainId, RequestsQuery["requests"]>>,
+-  ) =>
+-    Object.values(stacks).some(
+-      (reqs) => (reqs?.length ?? 0) >= PROFILES_DISPLAY_REQUIRED_REQS,
++  const anyFullPage = (pageSizes: Partial<Record<SupportedChainId, number>>) =>
++    Object.values(pageSizes).some(
++      (size) => (size ?? 0) >= PROFILES_DISPLAY_REQUIRED_REQS,
+     );
+ 
+   const ensureContractData = async () => {
+@@ -232,20 +256,28 @@ function RequestsGrid() {
+   };
+ 
+   const loadInit = async () => {
++    const generation = ++requestGeneration.current;
+     loading.start("init");
+     setLoadError(false);
+     try {
+       await ensureContractData();
+-      const { stacks, failedChainIds: failed } = await getRequestsInitData();
+-      setHasMore(anyFullPage(stacks));
++      const {
++        stacks,
++        failedChainIds: failed,
++        pageSizes,
++      } = await getRequestsInitData();
++      if (generation !== requestGeneration.current) return;
++      pageOffsets.current = pageSizes;
++      setHasMore(anyFullPage(pageSizes));
+       chainStacks$.set(stacks);
+       setFailedChainIds(failed);
+     } catch (err) {
++      if (generation !== requestGeneration.current) return;
+       console.error("Failed to load requests:", err);
+       setLoadError(true);
+       setFailedChainIds(allChainIds);
+     } finally {
+-      loading.stop();
++      if (generation === requestGeneration.current) loading.stop();
+     }
+   };
+ 
+@@ -268,16 +300,29 @@ function RequestsGrid() {
+   useMountOnce(() => {
+     const dispose = filter$.onChange(
+       async ({
+-        value: { chainId: chainFilter, search, status, cursor },
++        value: { chainId: chainFilter, search, status, cursor, retry },
+         getPrevious,
+       }) => {
++        const generation = ++requestGeneration.current;
++        const previous = getPrevious();
++        const scopeChanged =
++          search !== previous.search ||
++          status !== previous.status ||
++          chainFilter !== previous.chainId;
+         loading.start();
+         setLoadError(false);
+         try {
+-          await ensureContractData();
+-          const loadContinued = cursor > getPrevious().cursor;
++          const [, searchData] = await Promise.all([
++            ensureContractData(),
++            loadSearchFilter(search, retry !== previous.retry),
++          ]);
++          if (generation !== requestGeneration.current) return;
++          const loadContinued = cursor > previous.cursor;
+           const fetchChains: SupportedChain[] = [];
+           const fetchPromises: Promise<RequestsQuery>[] = [];
++          const fetchOffsets: number[] = [];
++          const nextOffsets: Partial<Record<SupportedChainId, number>> =
++            loadContinued ? { ...pageOffsets.current } : {};
+ 
+           const chainStacks = filterChainStacksForChain(
+             chainStacks$.get(),
+@@ -294,13 +339,12 @@ function RequestsGrid() {
+               displayedForChain + REQUESTS_BATCH_SIZE >=
+                 chainStacks[chain.id].length
+             ) {
+-              const where: any = {
+-                ...getRequestStatusFilter(status),
+-                ...getRequestSearchFilter(search),
++              const where: Request_Filter = {
++                and: [getRequestStatusFilter(status), searchData.where],
+               };
+ 
+               const skipNumber = loadContinued
+-                ? chainStacks[chain.id].length
++                ? (nextOffsets[chain.id] ?? 0)
+                 : 0;
+ 
+               const promises = getRequestsLoadingPromises(
+@@ -311,6 +355,7 @@ function RequestsGrid() {
+ 
+               fetchChains.push(chain);
+               fetchPromises.push(promises);
++              fetchOffsets.push(skipNumber);
+             }
+           }
+ 
+@@ -318,10 +363,17 @@ function RequestsGrid() {
+             chainStacks$.set(chainStacks);
+           } else {
+             const settled = await Promise.allSettled(fetchPromises);
++            if (generation !== requestGeneration.current) return;
+             const fetchFailedChainIds: SupportedChainId[] = [];
+             const res: RequestsQuery[] = settled.map((result, i) => {
+-              if (result.status === "fulfilled") return result.value;
+               const chain = fetchChains[i];
++              if (result.status === "fulfilled") {
++                if (chain) {
++                  nextOffsets[chain.id] =
++                    (fetchOffsets[i] ?? 0) + result.value.requests.length;
++                }
++                return result.value;
++              }
+               if (chain) {
+                 console.error(
+                   `Subgraph query failed on ${chain.name}:`,
+@@ -331,11 +383,9 @@ function RequestsGrid() {
+               }
+               return { requests: [] };
+             });
+-            setHasMore(
+-              res.some(
+-                (r) =>
+-                  (r?.requests ?? []).length >= PROFILES_DISPLAY_REQUIRED_REQS,
+-              ),
++            const hasAnotherPage = res.some(
++              (r) =>
++                (r?.requests ?? []).length >= PROFILES_DISPLAY_REQUIRED_REQS,
+             );
+             const { stacks, failedChainIds: initFailed } =
+               await getFilteredRequestsInitData(
+@@ -350,19 +400,37 @@ function RequestsGrid() {
+                   chainStacks,
+                 ),
+               );
++            if (generation !== requestGeneration.current) return;
++            pageOffsets.current = nextOffsets;
++            setHasMore(hasAnotherPage);
+             chainStacks$.set(stacks);
+             setFailedChainIds([
+-              ...new Set([...fetchFailedChainIds, ...initFailed]),
++              ...new Set([
++                ...searchData.failedChainIds,
++                ...fetchFailedChainIds,
++                ...initFailed,
++              ]),
+             ]);
+             if (fetchFailedChainIds.length === fetchChains.length)
+               setLoadError(true);
+           }
+         } catch (err) {
++          if (generation !== requestGeneration.current) return;
+           console.error("Failed to load requests:", err);
++          if (scopeChanged) {
++            chainStacks$.set(
++              supportedChains.reduce(
++                (stacks, chain) => ({ ...stacks, [chain.id]: [] }),
++                {} as Record<SupportedChainId, RequestsQuery["requests"]>,
++              ),
++            );
++            pageOffsets.current = {};
++            setHasMore(false);
++          }
+           setLoadError(true);
+           setFailedChainIds(chainFilter ? [chainFilter] : allChainIds);
+         } finally {
+-          loading.stop();
++          if (generation === requestGeneration.current) loading.stop();
+         }
+       },
+     );
+@@ -372,7 +440,11 @@ function RequestsGrid() {
+       filter$.assign({ cursor: 1, retry: filter$.retry.peek() + 1 });
+     else loadInit();
+ 
+-    return dispose;
++    return () => {
++      requestGeneration.current++;
++      searchLookup.current?.controller.abort();
++      dispose();
++    };
+   });
+ 
+   const settling = searchQuery !== filter.search;
+@@ -380,14 +452,17 @@ function RequestsGrid() {
+     settling || (pending && (loadingType === "init" || filter.cursor === 1));
+   const showError = !showSkeleton && loadError && requests.length === 0;
+   const showEmpty =
+-    !showSkeleton && !pending && !loadError && requests.length === 0;
++    !showSkeleton &&
++    !pending &&
++    !loadError &&
++    requests.length === 0 &&
++    !hasMore;
+   const hasActiveFilter =
+     !!filter.search || filter.status !== RequestStatus.ALL || !!filter.chainId;
+   const showLoadMore =
+     !showSkeleton &&
+     !showError &&
+     !showEmpty &&
+-    requests.length > 0 &&
+     (hasMore || loadedRequests.length > requests.length);
+ 
+   return (
+diff --git a/src/data/request.ts b/src/data/request.ts
+index 5dbaeaa6f1aa3d0bdb6b972fd94295a07c302c00..0282aec5b7dcfb48f058aa5905a3f4a6ae415939 100644
+--- a/src/data/request.ts
++++ b/src/data/request.ts
+@@ -6,8 +6,9 @@ import {
+   legacyChain,
+ } from "config/chains";
+ import { sdk } from "config/subgraph";
+-import { RequestsQuery } from "generated/graphql";
++import { Request_Filter, RequestsQuery } from "generated/graphql";
+ import { cache } from "react";
++import { getV2RequestsFilter, isV1RequestIndex } from "utils/requestVisibility";
+ import { Address, Hash, concat, keccak256, toHex } from "viem";
+ import { settleChainQueriesWithStatus } from "./chainQuery";
+ import { sanitizeHeadRequests } from "./sanitizer";
+@@ -23,6 +24,11 @@ export interface RequestStacksResult {
+   failedChainIds: SupportedChainId[];
+ }
+ 
++export interface PagedRequestStacksResult extends RequestStacksResult {
++  /** Primary query page sizes, before cross-chain identity enrichment. */
++  pageSizes: Record<SupportedChainId, number>;
++}
++
+ const completeCrossChains = async (out: RequestStacks) => {
+   function mergeObjectsWithArrays(obj1: RequestStacks, obj2: RequestStacks) {
+     const entries = [...Object.entries(obj1), ...Object.entries(obj2)];
+@@ -68,29 +74,32 @@ const completeCrossChains = async (out: RequestStacks) => {
+   };
+ };
+ 
+-const _getPagedRequests = async (): Promise<RequestStacksResult> => {
++const _getPagedRequests = async (): Promise<PagedRequestStacksResult> => {
+   const { values: res, failedChains } = await settleChainQueriesWithStatus(
+     (chain) =>
+       sdk[chain.id].Requests({
+         first: PROFILES_DISPLAY_REQUIRED_REQS,
++        where: getV2RequestsFilter(),
+       }),
+     emptyRequests,
+   );
+   const out = supportedChains.reduce(
+     (acc, chain, i) => ({
+       ...acc,
+-      [chain.id]:
+-        chain.id === legacyChain.id
+-          ? (res[i]?.requests ?? []).filter(
+-              (r) => !(r.status.id === "vouching" && Number(r.index) <= -1),
+-            )
+-          : (res[i]?.requests ?? []),
++      [chain.id]: res[i]?.requests ?? [],
+     }),
+     {} as RequestStacks,
+   );
+   const crossChain = await completeCrossChains(out);
+   return {
+     stacks: crossChain.stacks,
++    pageSizes: supportedChains.reduce(
++      (sizes, chain, index) => ({
++        ...sizes,
++        [chain.id]: res[index]?.requests.length ?? 0,
++      }),
++      {} as Record<SupportedChainId, number>,
++    ),
+     failedChainIds: [
+       ...new Set([
+         ...failedChains.map((chain) => chain.id),
+@@ -107,37 +116,57 @@ const _getPagedRequests = async (): Promise<RequestStacksResult> => {
+  */
+ export const getRequestsLoadingPromises = async (
+   chainId: SupportedChainId,
+-  where: any,
++  where: Request_Filter,
+   skipNumber: number,
+ ): Promise<RequestsQuery> => {
+   const result = await sdk[chainId].Requests({
+-    where: {
+-      ...where,
+-    },
++    where: getV2RequestsFilter(where),
+     first: PROFILES_DISPLAY_REQUIRED_REQS,
+     skip: skipNumber,
+   });
+ 
+-  // Manually filter out legacy vouching requests (index <= -1) for legacy chain
+-  if (chainId === legacyChain.id) {
+-    result.requests = result.requests.filter(
+-      (r) => !(r.status.id === "vouching" && Number(r.index) <= -1),
+-    );
+-  }
+-
+   return result;
+ };
+ 
+-export const getRequestsInitData = async (): Promise<RequestStacksResult> => {
+-  return await getFilteredRequestsInitData(undefined);
++const getVisibleRequestStacks = async (
++  all: RequestStacks,
++  out: RequestStacks,
++): Promise<RequestStacks> => {
++  // Historical requests may supply identity evidence for a bridged v2 profile.
++  // Keep that enrichment context, then exclude legacy rows from discovery.
++  const enriched = await sanitizeHeadRequests(all, out);
++  const stacks = supportedChains.reduce(
++    (visible, chain) => ({
++      ...visible,
++      [chain.id]: enriched[chain.id].filter(
++        (request) => !isV1RequestIndex(request.index),
++      ),
++    }),
++    {} as RequestStacks,
++  );
++  return stacks;
+ };
+ 
++export const getRequestsInitData =
++  async (): Promise<PagedRequestStacksResult> => {
++    const result = await _getPagedRequests();
++    return {
++      ...result,
++      stacks: await getVisibleRequestStacks(result.stacks, result.stacks),
++    };
++  };
++
+ export const getFilteredRequestsInitData = async (
+-  filtered: RequestStacks | undefined,
++  filtered: RequestStacks,
+ ): Promise<RequestStacksResult> => {
+-  const { stacks: all, failedChainIds } = await _getPagedRequests();
+-  const out: RequestStacks = filtered ? filtered : all;
+-  return { stacks: await sanitizeHeadRequests(all, out), failedChainIds };
++  // Enrich the actual search/page candidates, which may not occur in the
++  // unfiltered first page. Keep enrichment out of the displayed page offset.
++  const { stacks: context, failedChainIds } =
++    await completeCrossChains(filtered);
++  return {
++    stacks: await getVisibleRequestStacks(context, filtered),
++    failedChainIds,
++  };
+ };
+ 
+ export const genRequestId = (pohId: Hash, index: number) => {
+diff --git a/src/app/[pohid]/ProfileVisibilityNotice.tsx b/src/app/[pohid]/ProfileVisibilityNotice.tsx
+new file mode 100644
+index 0000000000000000000000000000000000000000..f3065b159579c171a3f612662351f33d98bd26ff
+--- /dev/null
++++ b/src/app/[pohid]/ProfileVisibilityNotice.tsx
+@@ -0,0 +1,60 @@
++import {
++  getProfileVisibility,
++  type ProfileVisibility,
++} from "data/profileVisibility";
++import type { Metadata } from "next";
++import Link from "next/link";
++import { machinifyId } from "utils/identifier";
++import type { Hash } from "viem";
++
++import RetryButton from "./RetryButton";
++
++export async function getProfileVisibilityMetadata(
++  pohid: string,
++): Promise<Metadata> {
++  const pohId = machinifyId(pohid);
++  if (!pohId) return {};
++
++  const visibility = await getProfileVisibility(pohId);
++  // A temporary subgraph outage must not de-index a potentially valid profile.
++  return visibility === "hidden"
++    ? { robots: { index: false, follow: false } }
++    : {};
++}
++
++interface ProfileVisibilityNoticeProps {
++  pohId: Hash;
++  visibility: Exclude<ProfileVisibility, "visible">;
++}
++
++export default function ProfileVisibilityNotice({
++  pohId,
++  visibility,
++}: ProfileVisibilityNoticeProps) {
++  const hidden = visibility === "hidden";
++
++  return (
++    <div className="content paper-inset flex max-w-[800px] flex-col items-center px-4 py-12 text-center sm:px-8 lg:px-10">
++      <h1 className="text-primaryText text-xl font-semibold">
++        {hidden
++          ? "This profile is no longer displayed"
++          : "Profile temporarily unavailable"}
++      </h1>
++      <p className="text-secondaryText mt-3 max-w-xl text-sm leading-6">
++        {hidden
++          ? "Legacy v1 profiles are not shown on this site. You can still check the available claim options for this Humanity ID."
++          : "We couldn't confirm this profile's current status. Please try again shortly."}
++      </p>
++      {hidden ? (
++        <Link className="btn-primary mt-6" href={`/${pohId}/claim`}>
++          Check claim options
++        </Link>
++      ) : (
++        <RetryButton className="btn-primary mt-6" />
++      )}
++      <Link className="mt-4 text-sm text-peach underline" href="/">
++        Back to the registry
++      </Link>
++    </div>
++  );
++}
+diff --git a/src/data/profileVisibility.ts b/src/data/profileVisibility.ts
+new file mode 100644
+index 0000000000000000000000000000000000000000..75da71ce33c52f0e21cc3faebab8fb8695678e2b
+--- /dev/null
++++ b/src/data/profileVisibility.ts
+@@ -0,0 +1,91 @@
++import { supportedChains } from "config/chains";
++import { sdk } from "config/subgraph";
++import { cache } from "react";
++import { getV2RequestsFilter, isV1RequestIndex } from "utils/requestVisibility";
++import type { Hash } from "viem";
++
++export type ProfileVisibility = "visible" | "hidden" | "unknown";
++
++const VISIBILITY_QUERY_TIMEOUT_MS = 10_000;
++
++const findProfileRequests = (pohId: Hash, version: "v1" | "v2") =>
++  Promise.allSettled(
++    supportedChains.map(async (chain) => {
++      try {
++        const { requests } = await sdk[chain.id].Requests(
++          {
++            first: 1,
++            where:
++              version === "v2"
++                ? getV2RequestsFilter({ humanity_: { id: pohId } })
++                : {
++                    humanity_: { id: pohId },
++                    index_gt: "-100",
++                    index_lt: "0",
++                  },
++          },
++          undefined,
++          AbortSignal.timeout(VISIBILITY_QUERY_TIMEOUT_MS),
++        );
++
++        // The filter runs before first: 1, so a long legacy history cannot
++        // conceal a v2 request. Do not turn an unexpected payload into a
++        // conclusive absence of v2 activity.
++        if (
++          requests.some((request) => {
++            const index = Number(request.index);
++            return (
++              request.index == null ||
++              !Number.isInteger(index) ||
++              isV1RequestIndex(index) !== (version === "v1")
++            );
++          })
++        ) {
++          throw new Error(
++            "Unexpected request version in profile visibility query",
++          );
++        }
++
++        return requests.length > 0;
++      } catch (error) {
++        console.error(
++          `Profile visibility query failed on ${chain.name}:`,
++          error,
++        );
++        throw error;
++      }
++    }),
++  );
++
++/**
++ * Public visibility only. Claim eligibility and historical identity lookups
++ * must keep their full data, including legacy evidence used by migrated users.
++ */
++export const getProfileVisibility = cache(
++  async (pohId: Hash): Promise<ProfileVisibility> => {
++    const v2Results = await findProfileRequests(pohId, "v2");
++
++    // A confirmed v2 record is enough, even during an outage on another chain.
++    // Pending, expired, revoked and bridged v2 activity all count.
++    if (
++      v2Results.some((result) => result.status === "fulfilled" && result.value)
++    )
++      return "visible";
++    if (v2Results.some((result) => result.status === "rejected"))
++      return "unknown";
++
++    const legacyResults = await findProfileRequests(pohId, "v1");
++    if (
++      legacyResults.some(
++        (result) => result.status === "fulfilled" && result.value,
++      )
++    )
++      return "hidden";
++    if (legacyResults.some((result) => result.status === "rejected"))
++      return "unknown";
++
++    // Preserve the existing unclaimed-ID entry when neither version has a
++    // record. It contains no historical identity and can start a new claim.
++    return "visible";
++  },
++);
+diff --git a/src/data/requestSearch.ts b/src/data/requestSearch.ts
+new file mode 100644
+index 0000000000000000000000000000000000000000..a446611d9ed06e469652c874313057ee63840124
+--- /dev/null
++++ b/src/data/requestSearch.ts
+@@ -0,0 +1,118 @@
++import { supportedChains } from "config/chains";
++import type { SupportedChain, SupportedChainId } from "config/chains";
++import { subgraph_url } from "config/subgraph";
++import type { Claimer_Filter, Request_Filter } from "generated/graphql";
++import { getRequestSearchFilter } from "utils/requestSearch";
++import { SubgraphUnavailableError } from "./chainQuery";
++
++const CLAIMERS_PAGE_SIZE = 1000;
++const claimerAddressPattern = /^0x[0-9a-f]{40}$/i;
++const SEARCH_CLAIMERS_QUERY = `
++  query RequestSearchClaimers($where: Claimer_filter!, $first: Int!) {
++    claimers(where: $where, first: $first, orderBy: id, orderDirection: asc) {
++      id
++    }
++  }
++`;
++
++export interface CrossChainRequestSearchFilter {
++  where: Request_Filter;
++  failedChainIds: SupportedChainId[];
++}
++
++const getMatchingClaimers = async (
++  chain: SupportedChain,
++  name: string,
++  signal?: AbortSignal,
++): Promise<string[]> => {
++  const ids: string[] = [];
++  let cursor: string | undefined;
++
++  while (true) {
++    signal?.throwIfAborted();
++    const where: Claimer_Filter = {
++      name_contains_nocase: name,
++      ...(cursor ? { id_gt: cursor } : {}),
++    };
++    const response = await fetch(subgraph_url[chain.id], {
++      method: "POST",
++      headers: { "Content-Type": "application/json" },
++      body: JSON.stringify({
++        query: SEARCH_CLAIMERS_QUERY,
++        variables: { where, first: CLAIMERS_PAGE_SIZE },
++      }),
++      cache: "no-store",
++      signal,
++    });
++    if (!response.ok) throw new Error(`HTTP ${response.status}`);
++
++    const payload = (await response.json()) as {
++      data?: { claimers?: { id?: unknown }[] };
++      errors?: { message?: string }[];
++    };
++    if (payload.errors?.length)
++      throw new Error("Claimer name lookup returned GraphQL errors");
++    const claimers = payload.data?.claimers;
++    if (!Array.isArray(claimers))
++      throw new Error("Claimer name lookup returned no result list");
++
++    for (const claimer of claimers) {
++      if (
++        typeof claimer?.id !== "string" ||
++        !claimerAddressPattern.test(claimer.id)
++      )
++        throw new Error("Claimer name lookup returned an invalid address");
++      const id = claimer.id.toLowerCase();
++      // Fixed-width addresses sort lexically in the same order as Bytes. A
++      // non-advancing page must fail rather than loop or skip search matches.
++      if (cursor && id <= cursor)
++        throw new Error("Claimer name lookup cursor did not advance");
++      ids.push(id);
++      cursor = id;
++    }
++
++    if (claimers.length < CLAIMERS_PAGE_SIZE) return ids;
++  }
++};
++
++/**
++ * A transferred v2 request can have no local name. Match claimer addresses on
++ * both chains so its source-chain name remains searchable. Only minimal IDs
++ * are fetched here; the caller still applies its v2/status filters to Requests.
++ */
++export const getCrossChainRequestSearchFilter = async (
++  search: string,
++  signal?: AbortSignal,
++): Promise<CrossChainRequestSearchFilter> => {
++  signal?.throwIfAborted();
++  const original = getRequestSearchFilter(search);
++  const name = original.claimer_?.name_contains_nocase;
++  if (typeof name !== "string") return { where: original, failedChainIds: [] };
++
++  const results = await Promise.allSettled(
++    supportedChains.map((chain) => getMatchingClaimers(chain, name, signal)),
++  );
++  // Cancellation is not a subgraph outage and must not populate a stale cache.
++  signal?.throwIfAborted();
++
++  const ids = new Set<string>();
++  const failedChainIds: SupportedChainId[] = [];
++  const reasons: unknown[] = [];
++  results.forEach((result, index) => {
++    if (result.status === "fulfilled") {
++      result.value.forEach((id) => ids.add(id));
++    } else {
++      const chain = supportedChains[index]!;
++      failedChainIds.push(chain.id);
++      reasons.push(result.reason);
++      console.error(`Name lookup failed on ${chain.name}:`, result.reason);
++    }
++  });
++  if (failedChainIds.length === supportedChains.length)
++    throw new SubgraphUnavailableError(reasons);
++
++  return {
++    where: ids.size ? { or: [original, { claimer_in: [...ids] }] } : original,
++    failedChainIds,
++  };
++};
+diff --git a/src/utils/requestVisibility.ts b/src/utils/requestVisibility.ts
+new file mode 100644
+index 0000000000000000000000000000000000000000..b93da0116216bc621e2bb78de62714713b6c7c01
+--- /dev/null
++++ b/src/utils/requestVisibility.ts
+@@ -0,0 +1,19 @@
++import type { Request_Filter } from "generated/graphql";
++
++/** Legacy requests use -99 through -1; indexes <= -100 are bridged v2 requests. */
++export const isV1RequestIndex = (index: number | string): boolean => {
++  const value = Number(index);
++  return Number.isInteger(value) && value < 0 && value > -100;
++};
++
++/**
++ * Restrict discovery before pagination while preserving the caller's search
++ * and status conditions, including any existing OR clauses.
++ */
++export const getV2RequestsFilter = (where?: Request_Filter): Request_Filter => {
++  const v2Requests: Request_Filter = {
++    or: [{ index_gte: "0" }, { index_lte: "-100" }],
++  };
++
++  return where ? { and: [where, v2Requests] } : v2Requests;
++};
+diff --git a/tests/profile-visibility.test.cjs b/tests/profile-visibility.test.cjs
+new file mode 100644
+index 0000000000000000000000000000000000000000..cb7cc9f0de2646f15c3ffda2ae876aff67ebf4b8
+--- /dev/null
++++ b/tests/profile-visibility.test.cjs
+@@ -0,0 +1,539 @@
++const assert = require("node:assert/strict");
++const { readFileSync } = require("node:fs");
++const path = require("node:path");
++const test = require("node:test");
++const vm = require("node:vm");
++const ts = require("typescript");
++
++const sourceRoot = path.resolve(__dirname, "../src");
++const pohId = `0x${"1".repeat(40)}`;
++const otherId = `0x${"2".repeat(40)}`;
++const chains = [
++  { id: 1, name: "Ethereum" },
++  { id: 100, name: "Gnosis" },
++];
++
++function matches(record, where) {
++  return Object.entries(where ?? {}).every(([key, expected]) => {
++    if (key === "and") return expected.every((part) => matches(record, part));
++    if (key === "or") return expected.some((part) => matches(record, part));
++    if (key.endsWith("_")) return matches(record[key.slice(0, -1)], expected);
++    const comparison = key.match(/^(.*)_(gte|lte|gt|lt)$/);
++    if (!comparison) return record?.[key] === expected;
++    const value = Number(record[comparison[1]]);
++    switch (comparison[2]) {
++      case "gte":
++        return value >= Number(expected);
++      case "lte":
++        return value <= Number(expected);
++      case "gt":
++        return value > Number(expected);
++      case "lt":
++        return value < Number(expected);
++      default:
++        throw new Error(`Unexpected fixture filter ${key}`);
++    }
++  });
++}
++
++function request(index, overrides = {}) {
++  return {
++    index: String(index),
++    humanity: { id: pohId },
++    creationTime: 100,
++    lastStatusChange: 100,
++    status: { id: "resolved" },
++    revocation: false,
++    claimer: { id: otherId, name: "PRIVATE LEGACY NAME" },
++    requester: otherId,
++    evidenceGroup: { evidence: [{ uri: "ipfs://private-legacy-media" }] },
++    arbitratorHistory: { registrationMeta: "policy" },
++    ...overrides,
++  };
++}
++
++const element = (type, props) => ({ type, props: props ?? {} });
++function component(name) {
++  const render = ({ children, ...props }) =>
++    element(name, { ...props, children });
++  render.displayName = name;
++  return render;
++}
++
++class RedirectSignal extends Error {
++  constructor(to) {
++    super(`redirect ${to}`);
++    this.to = to;
++  }
++}
++
++function setup(fixtures = {}, options = {}) {
++  const calls = [];
++  const coreCalls = [];
++  const modules = new Map();
++  const sdk = Object.fromEntries(
++    chains.map((chain) => [
++      chain.id,
++      {
++        Requests: async (variables) => {
++          const call = {
++            chainId: chain.id,
++            variables: structuredClone(variables),
++          };
++          calls.push(call);
++          if (options.failQuery?.(call))
++            throw new Error("Synthetic subgraph outage");
++          const rows = (fixtures[chain.id] ?? [])
++            .filter((row) => matches(row, variables.where))
++            .sort((a, b) => b.creationTime - a.creationTime);
++          return { requests: structuredClone(rows.slice(0, variables.first)) };
++        },
++      },
++    ]),
++  );
++  const runCore =
++    (name, fn) =>
++    async (...args) => {
++      coreCalls.push({ name, args });
++      if (!fn) throw new Error(`Unexpected identity dependency: ${name}`);
++      return fn(...args);
++    };
++  const dependencies = {
++    "react/jsx-runtime": { jsx: element, jsxs: element, Fragment: "fragment" },
++    react: { cache: (fn) => fn, Suspense: component("suspense") },
++    "config/chains": {
++      supportedChains: chains,
++      legacyChain: chains[0],
++      paramToChain: (value) =>
++        chains.find(
++          (chain) =>
++            String(chain.id) === value ||
++            chain.name.toLowerCase() === value.toLowerCase(),
++        ),
++    },
++    "config/subgraph": { sdk },
++    "utils/identifier": {
++      machinifyId: (value) =>
++        /^0x[0-9a-f]{40}$/i.test(value) ? value.toLowerCase() : null,
++      prettifyId: (value) => value.slice(2).toUpperCase(),
++    },
++    "next/link": component("a"),
++    "next/image": component("img"),
++    "next/navigation": {
++      RedirectType: { replace: "replace" },
++      redirect: (to) => {
++        throw new RedirectSignal(to);
++      },
++    },
++    "data/contract": {
++      getContractData: runCore("getContractData", options.contract),
++      getContractDataAllChains: runCore(
++        "getContractDataAllChains",
++        options.contracts,
++      ),
++    },
++    "data/request": {
++      getRequestPageData: runCore("getRequestPageData", options.request),
++      getHistoricalWinnerClaim: runCore(
++        "getHistoricalWinnerClaim",
++        options.historical,
++      ),
++      getOffChainVouches: runCore("getOffChainVouches", () => []),
++    },
++    "data/vouch": {
++      getRequestVouchData: runCore("getRequestVouchData", () => ({
++        onChainVouches: [],
++        validVouches: [],
++      })),
++    },
++    "data/chainQuery": {
++      SubgraphUnavailableError: Error,
++      isAnySubgraphAlive: runCore("isAnySubgraphAlive", () => true),
++    },
++    "data/humanity": {
++      getHumanityData: runCore("getHumanityData", options.humanity),
++    },
++    "data/registration": {
++      getRegistrationData: runCore("getRegistrationData", options.registration),
++    },
++    "data/costs": { getArbitrationCost: runCore("getArbitrationCost") },
++    "data/humanityEvents": { getHumanityEvents: runCore("getHumanityEvents") },
++    "data/requestTimeline": {
++      getRequestTimelineData: runCore("getRequestTimelineData"),
++    },
++    "utils/status": { RequestStatus: {}, getStatus: runCore("getStatus") },
++    "../profilePageData": { getProfileBaseData: runCore("getProfileBaseData") },
++  };
++
++  function load(relativePath) {
++    if (modules.has(relativePath)) return modules.get(relativePath).exports;
++    const filename = path.join(sourceRoot, relativePath);
++    const { outputText } = ts.transpileModule(readFileSync(filename, "utf8"), {
++      fileName: filename,
++      compilerOptions: {
++        module: ts.ModuleKind.CommonJS,
++        target: ts.ScriptTarget.ES2022,
++        jsx: ts.JsxEmit.ReactJSX,
++        esModuleInterop: true,
++      },
++    });
++    const loadedModule = { exports: {} };
++    modules.set(relativePath, loadedModule);
++    const requireDependency = (name) => {
++      if (name in dependencies) return dependencies[name];
++      if (name === "utils/requestVisibility")
++        return load("utils/requestVisibility.ts");
++      if (name === "data/profileVisibility")
++        return load("data/profileVisibility.ts");
++      if (name.endsWith("/ProfileVisibilityNotice"))
++        return load("app/[pohid]/ProfileVisibilityNotice.tsx");
++      if (name.startsWith("data/"))
++        throw new Error(`Unmocked data dependency ${name}`);
++      // UI dependencies remain identifiable without initializing Next or a wallet.
++      const label = name.split("/").at(-1);
++      return new Proxy(
++        { __esModule: true, default: component(label) },
++        {
++          get(target, key) {
++            return key in target ? target[key] : component(String(key));
++          },
++        },
++      );
++    };
++    const execute = new vm.Script(
++      `(function(require, module, exports, console) {\n${outputText}\n})`,
++      { filename },
++    ).runInThisContext();
++    execute(requireDependency, loadedModule, loadedModule.exports, {
++      error() {},
++      info() {},
++    });
++    return loadedModule.exports;
++  }
++  return {
++    load,
++    calls,
++    coreCalls,
++    resolver: load("data/profileVisibility.ts"),
++  };
++}
++
++async function render(node) {
++  if (node == null || typeof node === "boolean") return null;
++  if (Array.isArray(node)) return Promise.all(node.map(render));
++  if (typeof node !== "object") return node;
++  if (typeof node.type === "function")
++    return render(await node.type(node.props));
++  return {
++    type: node.type,
++    props: { ...node.props, children: await render(node.props.children) },
++  };
++}
++
++function findNode(node, predicate) {
++  if (!node || typeof node !== "object") return undefined;
++  if (Array.isArray(node))
++    return node.map((item) => findNode(item, predicate)).find(Boolean);
++  if (predicate(node)) return node;
++  return findNode(node.props?.children, predicate);
++}
++
++test("only legacy activity is hidden, independently of request status or expiry", async () => {
++  for (const chainId of [1, 100]) {
++    for (const index of [-1, -99]) {
++      const { resolver, calls } = setup({
++        [chainId]: [
++          request(index, { status: { id: "vouching" }, expirationTime: 1 }),
++        ],
++      });
++      assert.equal(await resolver.getProfileVisibility(pohId), "hidden");
++      assert.ok(calls.every(({ variables }) => variables.first === 1));
++    }
++  }
++});
++
++test("native and bridged v2 activity remains visible in every lifecycle state", async () => {
++  for (const chainId of [1, 100]) {
++    for (const index of [0, 1, -100, -101]) {
++      for (const status of [
++        "vouching",
++        "resolving",
++        "resolved",
++        "transferred",
++      ]) {
++        const { resolver } = setup({
++          [chainId]: [
++            request(index, {
++              status: { id: status },
++              expirationTime: 1,
++              revocation: true,
++            }),
++          ],
++        });
++        assert.equal(
++          await resolver.getProfileVisibility(pohId),
++          "visible",
++          `${chainId}/${index}/${status}`,
++        );
++      }
++    }
++  }
++});
++
++test("a long recent legacy history cannot conceal an older v2 migration", async () => {
++  const legacy = Array.from({ length: 80 }, (_, i) =>
++    request(-1 - i, { creationTime: 1000 + i }),
++  );
++  const { resolver } = setup({
++    1: [...legacy, request(0, { creationTime: 1 })],
++  });
++  assert.equal(await resolver.getProfileVisibility(pohId), "visible");
++});
++
++test("another person's v2 activity cannot make a legacy-only profile visible", async () => {
++  const { resolver } = setup({
++    1: [request(-1), request(0, { humanity: { id: otherId } })],
++  });
++  assert.equal(await resolver.getProfileVisibility(pohId), "hidden");
++});
++
++test("confirmed v2 activity stays visible if the other chain fails", async () => {
++  const { resolver } = setup(
++    { 1: [request(-100)] },
++    { failQuery: ({ chainId }) => chainId === 100 },
++  );
++  assert.equal(await resolver.getProfileVisibility(pohId), "visible");
++});
++
++test("unproven v2 absence during a partial or total outage stays unknown", async () => {
++  for (const failQuery of [({ chainId }) => chainId === 100, () => true]) {
++    const { resolver } = setup({ 1: [request(-1)] }, { failQuery });
++    assert.equal(await resolver.getProfileVisibility(pohId), "unknown");
++  }
++});
++
++test("empty successful lookups preserve the unclaimed-ID entry", async () => {
++  const { resolver } = setup();
++  assert.equal(await resolver.getProfileVisibility(pohId), "visible");
++});
++
++test("a failed legacy lookup cannot turn an unresolved identity into an empty profile", async () => {
++  const { resolver } = setup(
++    {},
++    { failQuery: ({ variables }) => variables.where.index_gt !== undefined },
++  );
++  assert.equal(await resolver.getProfileVisibility(pohId), "unknown");
++});
++
++test("conclusive v2 absence plus a confirmed legacy record is enough to hide", async () => {
++  const { resolver } = setup(
++    { 1: [request(-1)] },
++    {
++      failQuery: ({ chainId, variables }) =>
++        chainId === 100 && variables.where.index_gt !== undefined,
++    },
++  );
++  assert.equal(await resolver.getProfileVisibility(pohId), "hidden");
++});
++
++for (const route of [
++  "app/[pohid]/(profile)/page.tsx",
++  "app/[pohid]/[chain]/[request]/page.tsx",
++]) {
++  test(`${route}: hidden pages return no identity and retain an explicit claim link`, async () => {
++    const { load, coreCalls } = setup({ 1: [request(-1)] });
++    const page = load(route);
++    const props = {
++      params: Promise.resolve({ pohid: pohId, chain: "1", request: "-1" }),
++    };
++    const output = await render(await page.default(props));
++    const text = JSON.stringify(output);
++    assert.match(text, /This profile is no longer displayed/);
++    assert.doesNotMatch(text, /PRIVATE LEGACY NAME|private-legacy-media/);
++    assert.equal(
++      findNode(output, (node) => node.type === "img"),
++      undefined,
++    );
++    assert.ok(
++      findNode(
++        output,
++        (node) => node.type === "a" && node.props.href === `/${pohId}/claim`,
++      ),
++    );
++    assert.deepEqual(
++      coreCalls,
++      [],
++      "identity fetching and degraded rendering must not start",
++    );
++    assert.deepEqual(await page.generateMetadata(props), {
++      robots: { index: false, follow: false },
++    });
++  });
++
++  test(`${route}: uncertain visibility is unavailable without noindex or identity fallbacks`, async () => {
++    const { load, coreCalls } = setup(
++      { 1: [request(-1)] },
++      { failQuery: ({ chainId }) => chainId === 100 },
++    );
++    const page = load(route);
++    const props = {
++      params: Promise.resolve({ pohid: pohId, chain: "1", request: "-1" }),
++    };
++    const output = await render(await page.default(props));
++    assert.match(JSON.stringify(output), /Profile temporarily unavailable/);
++    assert.doesNotMatch(
++      JSON.stringify(output),
++      /PRIVATE LEGACY NAME|private-legacy-media/,
++    );
++    assert.deepEqual(coreCalls, []);
++    assert.deepEqual(await page.generateMetadata(props), {});
++  });
++}
++
++test("a migrated profile retains access to its historical legacy request", async () => {
++  const { load, coreCalls } = setup(
++    { 1: [request(-1)], 100: [request(0)] },
++    {
++      request: () => request(-1),
++      contract: () => {
++        throw new Error("Metadata unavailable");
++      },
++    },
++  );
++  const page = load("app/[pohid]/[chain]/[request]/page.tsx");
++  const props = {
++    params: Promise.resolve({ pohid: pohId, chain: "1", request: "-1" }),
++  };
++  const output = await render(await page.default(props));
++  assert.ok(findNode(output, (node) => node.type === "RequestIdentityCard"));
++  assert.match(JSON.stringify(output), /PRIVATE LEGACY NAME/);
++  assert.deepEqual(
++    coreCalls.find((call) => call.name === "getRequestPageData").args,
++    [1, pohId, -1],
++  );
++  assert.deepEqual(await page.generateMetadata(props), {});
++});
++
++const claimData = (expirationTime, overrides = {}) => ({
++  contracts: () => ({
++    1: { renewalPeriodDuration: 100 },
++    100: { renewalPeriodDuration: 100 },
++  }),
++  registration: () => ({
++    1: expirationTime ? { expirationTime, claimer: { id: otherId } } : null,
++    100: null,
++  }),
++  humanity: () => ({
++    1: {
++      humanity: {
++        winnerClaim: [{ index: "-1" }],
++        requests: [
++          { requester: otherId, revocation: false, status: { id: "vouching" } },
++        ],
++      },
++    },
++    100: { humanity: null },
++  }),
++  ...overrides,
++});
++
++test("a hidden legacy identity can still enter its claim/recovery flow", async () => {
++  const { load } = setup({ 1: [request(-1)] }, claimData());
++  const page = load("app/[pohid]/claim/page.tsx");
++  const output = await render(
++    await page.default({ params: Promise.resolve({ pohid: pohId }) }),
++  );
++  const form = findNode(output, (node) => node.type === "FormLoader");
++  assert.ok(form);
++  assert.equal(form.props.hasPastVerifiedClaim, true);
++  assert.equal(form.props.humanityActiveOnAnyChain, false);
++  assert.deepEqual(form.props.pendingClaimers, [otherId]);
++});
++
++test("active nonrenewable legacy registrations show their existing gate without redirect loops", async () => {
++  const { load } = setup(
++    { 1: [request(-1)] },
++    claimData(Date.now() / 1000 + 1000),
++  );
++  const page = load("app/[pohid]/claim/page.tsx");
++  const props = { params: Promise.resolve({ pohid: pohId }) };
++  const output = await render(await page.default(props));
++  assert.match(JSON.stringify(output), /already has an active registration/);
++  assert.doesNotMatch(
++    JSON.stringify(output),
++    /PRIVATE LEGACY NAME|private-legacy-media/,
++  );
++  assert.equal(
++    findNode(output, (node) => node.type === "FormLoader"),
++    undefined,
++  );
++  assert.deepEqual(await page.generateMetadata(props), {
++    robots: { index: false, follow: false },
++  });
++});
++
++test("legacy renewal eligibility and form data remain unchanged", async () => {
++  const { load } = setup(
++    { 1: [request(-1)] },
++    claimData(Date.now() / 1000 + 50),
++  );
++  const output = await render(
++    await load("app/[pohid]/claim/page.tsx").default({
++      params: Promise.resolve({ pohid: pohId }),
++    }),
++  );
++  const form = findNode(output, (node) => node.type === "FormLoader");
++  assert.ok(form);
++  assert.equal(form.props.renewal.chain.id, 1);
++  assert.equal(form.props.renewal.claimer.id, otherId);
++  assert.equal(form.props.humanityActiveOnAnyChain, true);
++});
++
++test("active nonrenewable v2 registrations keep their existing profile redirect", async () => {
++  const { load } = setup(
++    { 1: [request(0)] },
++    claimData(Date.now() / 1000 + 1000),
++  );
++  await assert.rejects(
++    load("app/[pohid]/claim/page.tsx").default({
++      params: Promise.resolve({ pohid: pohId }),
++    }),
++    (error) => error instanceof RedirectSignal && error.to === `/${pohId}`,
++  );
++});
++
++test("an active registration with uncertain visibility stays on a retryable claim page", async () => {
++  const { load } = setup(
++    { 1: [request(-1)] },
++    claimData(Date.now() / 1000 + 1000, {
++      failQuery: ({ chainId }) => chainId === 100,
++    }),
++  );
++  const output = await render(
++    await load("app/[pohid]/claim/page.tsx").default({
++      params: Promise.resolve({ pohid: pohId }),
++    }),
++  );
++  assert.match(JSON.stringify(output), /Profile temporarily unavailable/);
++  assert.equal(
++    findNode(output, (node) => node.type === "FormLoader"),
++    undefined,
++  );
++});
++
++test("claim eligibility read failures still reject instead of enabling a claim", async () => {
++  const { load } = setup(
++    { 1: [request(-1)] },
++    claimData(undefined, {
++      registration: () => {
++        throw new Error("Eligibility unavailable");
++      },
++    }),
++  );
++  await assert.rejects(
++    load("app/[pohid]/claim/page.tsx").default({
++      params: Promise.resolve({ pohid: pohId }),
++    }),
++    /Eligibility unavailable/,
++  );
++});
+diff --git a/tests/request-discovery.test.cjs b/tests/request-discovery.test.cjs
+new file mode 100644
+index 0000000000000000000000000000000000000000..b49c848b7e74fa9f841b0cd95c334d4cc697c8a3
+--- /dev/null
++++ b/tests/request-discovery.test.cjs
+@@ -0,0 +1,457 @@
++const assert = require("node:assert/strict");
++const { readFileSync } = require("node:fs");
++const path = require("node:path");
++const test = require("node:test");
++const vm = require("node:vm");
++const ts = require("typescript");
++
++// Run the real discovery code without Next.js, live subgraphs or wallet access.
++// The fixture SDK applies GraphQL filters BEFORE skip/first, as the subgraph does.
++const sourceRoot = path.resolve(__dirname, "../src");
++const chains = [
++  { id: 1, name: "Ethereum" },
++  { id: 100, name: "Gnosis" },
++];
++
++function matches(record, where) {
++  return Object.entries(where ?? {}).every(([key, expected]) => {
++    if (key === "and") return expected.every((part) => matches(record, part));
++    if (key === "or") return expected.some((part) => matches(record, part));
++    if (key.endsWith("_")) return matches(record[key.slice(0, -1)], expected);
++
++    const comparison = key.match(
++      /^(.*)_(contains_nocase|gte|lte|gt|lt|in|not)$/,
++    );
++    const field = comparison ? comparison[1] : key;
++    const value = record?.[field];
++    const scalar = value && typeof value === "object" ? value.id : value;
++    if (!comparison) return scalar === expected;
++
++    switch (comparison[2]) {
++      case "contains_nocase":
++        return String(scalar ?? "")
++          .toLowerCase()
++          .includes(expected.toLowerCase());
++      case "gte":
++        return Number(scalar) >= Number(expected);
++      case "lte":
++        return Number(scalar) <= Number(expected);
++      case "gt":
++        return Number(scalar) > Number(expected);
++      case "lt":
++        return Number(scalar) < Number(expected);
++      case "in":
++        return expected.includes(scalar);
++      case "not":
++        return scalar !== expected;
++      default:
++        throw new Error(`Unsupported fixture filter: ${key}`);
++    }
++  });
++}
++
++function request(id, index, overrides = {}) {
++  return {
++    id,
++    index: String(index),
++    creationTime: 1000,
++    lastStatusChange: 1000,
++    expirationTime: 2000000000,
++    status: { id: "resolved" },
++    revocation: false,
++    claimer: { id: `wallet-${id}`, name: `Person ${id}` },
++    humanity: { id: `humanity-${id}`, winnerClaim: [] },
++    evidenceGroup: { evidence: [{ uri: `ipfs://fixture-${id}` }] },
++    ...overrides,
++  };
++}
++
++function setup(fixtures = {}, { shouldFail, sanitize } = {}) {
++  const calls = [];
++  const sanitizerCalls = [];
++  const errors = [];
++  const chainCalls = new Map();
++  const sdk = Object.fromEntries(
++    chains.map(({ id: chainId }) => [
++      chainId,
++      {
++        Requests: async (variables) => {
++          const callForChain = (chainCalls.get(chainId) ?? 0) + 1;
++          chainCalls.set(chainId, callForChain);
++          calls.push({ chainId, variables: structuredClone(variables) });
++          if (shouldFail?.({ chainId, variables, callForChain }))
++            throw new Error(`Synthetic subgraph outage on ${chainId}`);
++
++          const matching = (fixtures[chainId] ?? [])
++            .filter((row) => matches(row, variables.where))
++            .sort(
++              (left, right) =>
++                Number(right.creationTime) - Number(left.creationTime),
++            );
++          const skip = variables.skip ?? 0;
++          return {
++            requests: structuredClone(
++              matching.slice(skip, skip + variables.first),
++            ),
++          };
++        },
++      },
++    ]),
++  );
++  const modules = new Map();
++  const unusedViemFunction = () => {
++    throw new Error("Discovery should not need wallet/request-id operations");
++  };
++  const dependencies = {
++    "config/chains": {
++      supportedChains: chains,
++      legacyChain: chains[0],
++      getForeignChain: (id) => (id === 1 ? 100 : 1),
++      idToChain: (id) => chains.find((chain) => chain.id === id),
++    },
++    "config/subgraph": { sdk, subgraph_url: {} },
++    react: { cache: (fn) => fn },
++    viem: {
++      concat: unusedViemFunction,
++      keccak256: unusedViemFunction,
++      toHex: unusedViemFunction,
++    },
++    "./sanitizer": {
++      sanitizeHeadRequests: async (all, out) => {
++        sanitizerCalls.push(structuredClone({ all, out }));
++        return sanitize ? sanitize(all, out) : out;
++      },
++    },
++  };
++
++  function load(relativePath) {
++    if (modules.has(relativePath)) return modules.get(relativePath).exports;
++    const filename = path.join(sourceRoot, relativePath);
++    const { outputText } = ts.transpileModule(readFileSync(filename, "utf8"), {
++      compilerOptions: {
++        module: ts.ModuleKind.CommonJS,
++        target: ts.ScriptTarget.ES2022,
++      },
++      fileName: filename,
++    });
++    const loadedModule = { exports: {} };
++    modules.set(relativePath, loadedModule);
++    const requireDependency = (name) => {
++      if (name in dependencies) return dependencies[name];
++      if (name === "./chainQuery") return load("data/chainQuery.ts");
++      if (name === "utils/requestVisibility")
++        return load("utils/requestVisibility.ts");
++      throw new Error(`Unexpected discovery dependency: ${name}`);
++    };
++    const execute = new vm.Script(
++      `(function (require, module, exports, console) {\n${outputText}\n})`,
++      { filename },
++    ).runInThisContext();
++    execute(requireDependency, loadedModule, loadedModule.exports, {
++      error: (...args) => errors.push(args),
++    });
++    return loadedModule.exports;
++  }
++
++  return {
++    api: load("data/request.ts"),
++    visibility: load("utils/requestVisibility.ts"),
++    chainQuery: load("data/chainQuery.ts"),
++    calls,
++    sanitizerCalls,
++    errors,
++  };
++}
++
++test("a page full of newer V1 records cannot crowd V2 profiles out of discovery", async () => {
++  const legacy = Array.from({ length: 60 }, (_, i) =>
++    request(`legacy-${i}`, -(i + 1), { creationTime: 20000 - i }),
++  );
++  const v2 = Array.from({ length: 60 }, (_, i) =>
++    request(`v2-${i}`, i, { creationTime: 10000 - i }),
++  );
++  const { api } = setup({ 1: [...legacy, ...v2] });
++  const result = await api.getRequestsInitData();
++
++  assert.equal(api.PROFILES_DISPLAY_REQUIRED_REQS, 48);
++  assert.deepEqual(
++    result.stacks[1].map((row) => row.id),
++    v2.slice(0, 48).map((row) => row.id),
++  );
++  assert.deepEqual(result.pageSizes, { 1: 48, 100: 0 });
++  assert.deepEqual(result.failedChainIds, []);
++});
++
++test("native, pending, expired and bridged V2 requests remain on both chains", async () => {
++  for (const chainId of [1, 100]) {
++    const rows = [
++      request("native", 0),
++      request("pending", 1, { status: { id: "vouching" } }),
++      request("expired", 2, { expirationTime: 1 }),
++      request("bridge-boundary", -100),
++      request("bridge-later", -101),
++      request("legacy-newest", -1),
++      request("legacy-pending", -2, { status: { id: "vouching" } }),
++      request("legacy-oldest", -99),
++    ];
++    const { api } = setup({ [chainId]: rows });
++    const result = await api.getRequestsInitData();
++    assert.deepEqual(
++      result.stacks[chainId].map((row) => row.id),
++      ["native", "pending", "expired", "bridge-boundary", "bridge-later"],
++      `chain ${chainId} must hide only the V1 index range`,
++    );
++  }
++});
++
++test("legacy classification respects the bridge boundary for numeric and string indexes", () => {
++  const { visibility } = setup();
++  for (const value of [-99, -1, "-99", "-1"])
++    assert.equal(visibility.isV1RequestIndex(value), true, String(value));
++  for (const value of [-101, -100, 0, 1, "-101", "-100", "0", "1"])
++    assert.equal(visibility.isV1RequestIndex(value), false, String(value));
++});
++
++test("V2 discovery preserves the caller's OR, status and search constraints", async () => {
++  const where = {
++    revocation: false,
++    status_: { id_in: ["resolving", "resolved"] },
++    or: [
++      { claimer_: { name_contains_nocase: "alice" } },
++      { humanity_: { id: "chosen-humanity" } },
++    ],
++  };
++  const originalWhere = structuredClone(where);
++  const rows = [
++    request("name-match", 0, {
++      claimer: { id: "alice-wallet", name: "ALICE" },
++    }),
++    request("id-match", -100, {
++      humanity: { id: "chosen-humanity" },
++      status: { id: "resolving" },
++    }),
++    request("wrong-search", 2),
++    request("wrong-status", 3, {
++      humanity: { id: "chosen-humanity" },
++      status: { id: "vouching" },
++    }),
++    request("wrong-revocation", 4, {
++      humanity: { id: "chosen-humanity" },
++      revocation: true,
++    }),
++    request("legacy-name", -1, { claimer: { id: "old-alice", name: "Alice" } }),
++    request("legacy-id", -99, { humanity: { id: "chosen-humanity" } }),
++  ];
++  const { api } = setup({ 100: rows });
++  const result = await api.getRequestsLoadingPromises(100, where, 0);
++
++  assert.deepEqual(
++    result.requests.map((row) => row.id),
++    ["name-match", "id-match"],
++  );
++  assert.deepEqual(
++    where,
++    originalWhere,
++    "the shared caller filter must not be mutated",
++  );
++});
++
++test("legacy transfer history can enrich a bridge without appearing in the display stacks", async () => {
++  const historical = request("legacy-transfer", -1, {
++    humanity: { id: "bridged-humanity" },
++    status: { id: "transferred" },
++    claimer: { id: "original-wallet", name: "Historical identity" },
++  });
++  const bridge = request("bridge", -100, {
++    humanity: { id: "bridged-humanity" },
++    claimer: { id: "destination-wallet", name: "" },
++    evidenceGroup: { evidence: [] },
++  });
++  const { api, sanitizerCalls } = setup(
++    { 1: [historical], 100: [bridge] },
++    {
++      sanitize: (all, out) => {
++        const source = all[1].find((row) => row.id === historical.id);
++        assert.ok(source, "the sanitizer needs the historical source request");
++        out[100][0].claimer.name = source.claimer.name;
++        out[100][0].evidenceGroup = structuredClone(source.evidenceGroup);
++        return out;
++      },
++    },
++  );
++  const result = await api.getRequestsInitData();
++
++  assert.ok(sanitizerCalls[0].all[1].some((row) => row.id === historical.id));
++  assert.equal(result.stacks[100][0].claimer.name, "Historical identity");
++  assert.deepEqual(
++    result.stacks[100][0].evidenceGroup,
++    historical.evidenceGroup,
++  );
++  assert.deepEqual(result.stacks[1], []);
++  assert.deepEqual(result.pageSizes, { 1: 0, 100: 1 });
++});
++
++test("raw page sizes count queried rows, independently of enrichment and repeated humanity IDs", async () => {
++  const sharedHumanity = { id: "same-person" };
++  const rows = {
++    1: [
++      request("first-request", 0, { humanity: sharedHumanity }),
++      request("second-request", 1, { humanity: sharedHumanity }),
++    ],
++    100: [request("cross-chain-request", -100, { humanity: sharedHumanity })],
++  };
++  const { api, sanitizerCalls } = setup(rows);
++  const result = await api.getRequestsInitData();
++
++  assert.ok(
++    sanitizerCalls[0].all[1].length > rows[1].length,
++    "fixture must exercise overlapping enrichment",
++  );
++  assert.deepEqual(result.pageSizes, { 1: 2, 100: 1 });
++});
++
++test("an older searched bridge gets its historical identity even outside the generic first page", async () => {
++  const recent = Array.from({ length: 60 }, (_, i) =>
++    request(`recent-${i}`, i, { creationTime: 10000 - i }),
++  );
++  const source = request("older-legacy-source", -1, {
++    creationTime: 1,
++    humanity: { id: "older-humanity" },
++    status: { id: "transferred" },
++    claimer: { id: "original-wallet", name: "Older searched identity" },
++  });
++  const bridge = request("older-bridge", -100, {
++    creationTime: 2,
++    humanity: { id: "older-humanity" },
++    claimer: { id: "new-wallet", name: "" },
++    evidenceGroup: { evidence: [] },
++  });
++  const { api } = setup(
++    { 1: [source], 100: [...recent, bridge] },
++    {
++      sanitize: (all, out) => {
++        const historical = all[1].find((row) => row.id === source.id);
++        assert.ok(
++          historical,
++          "search enrichment must query the searched humanity's history",
++        );
++        out[100][0].claimer.name = historical.claimer.name;
++        out[100][0].evidenceGroup = structuredClone(historical.evidenceGroup);
++        return out;
++      },
++    },
++  );
++  const unfiltered = await api.getRequestsLoadingPromises(100, {}, 0);
++  assert.equal(unfiltered.requests.length, 48);
++  assert.ok(unfiltered.requests.every((row) => row.id !== bridge.id));
++
++  const searched = await api.getRequestsLoadingPromises(
++    100,
++    { humanity_: { id: "older-humanity" } },
++    0,
++  );
++  const result = await api.getFilteredRequestsInitData({
++    1: [],
++    100: searched.requests,
++  });
++
++  assert.deepEqual(
++    result.stacks[100].map((row) => row.id),
++    [bridge.id],
++  );
++  assert.equal(result.stacks[100][0].claimer.name, "Older searched identity");
++  assert.deepEqual(result.stacks[100][0].evidenceGroup, source.evidenceGroup);
++  assert.deepEqual(result.stacks[1], []);
++});
++
++test("load-more uses the supplied V2 offset and returns the next valid page", async () => {
++  const legacy = Array.from({ length: 60 }, (_, i) =>
++    request(`legacy-${i}`, -(i + 1), { creationTime: 20000 - i }),
++  );
++  const v2 = Array.from({ length: 70 }, (_, i) =>
++    request(`v2-${i}`, i, { creationTime: 10000 - i }),
++  );
++  const { api, calls } = setup({ 1: [...legacy, ...v2] });
++  const first = await api.getRequestsInitData();
++  const more = await api.getRequestsLoadingPromises(1, {}, first.pageSizes[1]);
++
++  assert.equal(calls.at(-1).variables.skip, 48);
++  assert.deepEqual(
++    more.requests.map((row) => row.id),
++    v2.slice(48).map((row) => row.id),
++  );
++  assert.equal(more.requests.length, 22);
++  assert.ok(
++    more.requests.every(
++      (row) => !first.stacks[1].some((prior) => prior.id === row.id),
++    ),
++  );
++});
++
++test("caller-provided filtered stacks cannot reintroduce V1 display records", async () => {
++  const { api } = setup();
++  const result = await api.getFilteredRequestsInitData({
++    1: [request("legacy", -1), request("native", 0)],
++    100: [request("bridge", -100), request("legacy-other-chain", -99)],
++  });
++
++  assert.deepEqual(
++    result.stacks[1].map((row) => row.id),
++    ["native"],
++  );
++  assert.deepEqual(
++    result.stacks[100].map((row) => row.id),
++    ["bridge"],
++  );
++});
++
++test("partial outages preserve the live chain and remain distinguishable from no matches", async () => {
++  const { api } = setup(
++    { 1: [request("available", 0)] },
++    { shouldFail: ({ chainId }) => chainId === 100 },
++  );
++  const result = await api.getRequestsInitData();
++
++  assert.deepEqual(
++    result.stacks[1].map((row) => row.id),
++    ["available"],
++  );
++  assert.deepEqual(result.stacks[100], []);
++  assert.deepEqual(result.failedChainIds, [100]);
++  assert.deepEqual(result.pageSizes, { 1: 1, 100: 0 });
++  await assert.rejects(
++    api.getRequestsLoadingPromises(100, {}, 0),
++    /Synthetic subgraph outage/,
++  );
++
++  const empty = await setup().api.getRequestsInitData();
++  assert.deepEqual(empty.failedChainIds, []);
++  assert.deepEqual(empty.stacks, { 1: [], 100: [] });
++});
++
++test("an enrichment outage is reported without changing the successful primary page size", async () => {
++  const { api } = setup(
++    { 1: [request("ethereum-native", 0)], 100: [request("gnosis-native", 0)] },
++    {
++      shouldFail: ({ chainId, callForChain }) =>
++        chainId === 100 && callForChain > 1,
++    },
++  );
++  const result = await api.getRequestsInitData();
++
++  assert.deepEqual(result.failedChainIds, [100]);
++  assert.deepEqual(result.pageSizes, { 1: 1, 100: 1 });
++  assert.deepEqual(
++    result.stacks[100].map((row) => row.id),
++    ["gnosis-native"],
++  );
++});
++
++test("a complete subgraph outage rejects instead of returning an empty registry", async () => {
++  const { api, chainQuery } = setup({}, { shouldFail: () => true });
++  await assert.rejects(api.getRequestsInitData(), (error) => {
++    assert.ok(error instanceof chainQuery.SubgraphUnavailableError);
++    assert.equal(error.reasons.length, 2);
++    return true;
++  });
++});
+diff --git a/tests/request-grid.test.cjs b/tests/request-grid.test.cjs
+new file mode 100644
+index 0000000000000000000000000000000000000000..dab43c3872c12b7d7997e16147c00e71ac3866de
+--- /dev/null
++++ b/tests/request-grid.test.cjs
+@@ -0,0 +1,402 @@
++const assert = require("node:assert/strict");
++const { readFileSync } = require("node:fs");
++const path = require("node:path");
++const test = require("node:test");
++const vm = require("node:vm");
++const ts = require("typescript");
++
++const chains = [
++  { id: 1, name: "Ethereum" },
++  { id: 100, name: "Gnosis" },
++];
++const filename = path.resolve(__dirname, "../src/components/Request/Grid.tsx");
++const { outputText } = ts.transpileModule(readFileSync(filename, "utf8"), {
++  fileName: filename,
++  compilerOptions: {
++    module: ts.ModuleKind.CommonJS,
++    target: ts.ScriptTarget.ES2022,
++    jsx: ts.JsxEmit.ReactJSX,
++  },
++});
++
++function request(id, status = "resolved") {
++  return {
++    id,
++    index: 0,
++    status: { id: status },
++    revocation: false,
++    creationTime: 1000,
++    lastStatusChange: 1000,
++    expirationTime: 2000000000,
++    winnerParty: { id: "requester" },
++    requester: `wallet-${id}`,
++    claimer: { id: `wallet-${id}`, name: id },
++    humanity: { id },
++    evidenceGroup: { evidence: [] },
++  };
++}
++
++const initialPage = (rows, rawCount = rows.length) => ({
++  stacks: { 1: rows, 100: [] },
++  pageSizes: { 1: rawCount, 100: 0 },
++  failedChainIds: [],
++});
++
++function deferred() {
++  let resolve;
++  const promise = new Promise((done) => {
++    resolve = done;
++  });
++  return { promise, resolve };
++}
++
++// Execute the real component with small hook/store adapters. Rendering keeps
++// child elements opaque: these checks cover Grid's orchestration and output,
++// not React DOM, layout, GraphQL filtering, or child-card implementation.
++function setup({
++  initial,
++  page = async () => ({ requests: [] }),
++  search = async (query) => ({ where: { search: query }, failedChainIds: [] }),
++}) {
++  const calls = [];
++  const searchCalls = [];
++  const slots = [];
++  const timers = new Map();
++  let cursor = 0;
++  let effects = [];
++  let tree;
++  let timerId = 0;
++
++  function useRef(initialValue) {
++    const index = cursor++;
++    return (slots[index] ??= { current: initialValue });
++  }
++
++  function useState(initialValue) {
++    const ref = useRef(undefined);
++    if (!ref.initialized) {
++      ref.current =
++        typeof initialValue === "function" ? initialValue() : initialValue;
++      ref.initialized = true;
++    }
++    return [
++      ref.current,
++      (value) => {
++        ref.current = typeof value === "function" ? value(ref.current) : value;
++      },
++    ];
++  }
++
++  function useEffectMock(effect, deps) {
++    const ref = useRef(undefined);
++    if (
++      !ref.current ||
++      deps.some((value, index) => !Object.is(value, ref.current.deps[index]))
++    ) {
++      effects.push(() => {
++        ref.current?.cleanup?.();
++        ref.current = { deps: [...deps], cleanup: effect() };
++      });
++    }
++  }
++
++  function observable(initialValue) {
++    let value = initialValue;
++    const listeners = new Set();
++    const set = (nextValue) => {
++      const previous = value;
++      value = nextValue;
++      for (const listener of listeners) {
++        listener({ value, getPrevious: () => previous });
++      }
++    };
++    const api = {
++      get: () => value,
++      peek: () => value,
++      use: () => value,
++      set,
++      assign: (patch) => set({ ...value, ...patch }),
++      onChange: (listener) => {
++        listeners.add(listener);
++        return () => listeners.delete(listener);
++      },
++    };
++    return new Proxy(api, {
++      get: (target, key) =>
++        key in target
++          ? target[key]
++          : {
++              peek: () => value[key],
++              set: (next) =>
++                api.assign({
++                  [key]: typeof next === "function" ? next(value[key]) : next,
++                }),
++            },
++    });
++  }
++
++  const jsx = (type, props) => ({ type, props });
++  const dependencies = {
++    react: { useRef, useState, useEffect: useEffectMock },
++    "react/jsx-runtime": { jsx, jsxs: jsx, Fragment: "Fragment" },
++    "@legendapp/state": { observable },
++    "@legendapp/state/config/enableReactUse": { enableReactUse() {} },
++    "@legendapp/state/react": {
++      useMountOnce: (effect) => useEffectMock(effect, []),
++      useObservable: (value) => {
++        const ref = useRef(undefined);
++        return (ref.current ??= observable(value));
++      },
++      useSelector: (select) => select(),
++    },
++    "config/chains": {
++      supportedChains: chains,
++      legacyChain: chains[0],
++      idToChain: (id) => chains.find((chain) => chain.id === id),
++    },
++    "data/contract": {
++      getContractDataAllChains: async () => ({ 1: {}, 100: {} }),
++    },
++    "data/request": {
++      PROFILES_DISPLAY_REQUIRED_REQS: 48,
++      getRequestsInitData: async () => initial,
++      getFilteredRequestsInitData: async (stacks) => ({
++        stacks,
++        failedChainIds: [],
++      }),
++      getRequestsLoadingPromises: async (chainId, where, skip) => {
++        calls.push({ chainId, where, skip });
++        return page({ chainId, where, skip });
++      },
++    },
++    "data/requestSearch": {
++      getCrossChainRequestSearchFilter: (query, signal) => {
++        searchCalls.push({ query, signal });
++        return search(query, signal);
++      },
++    },
++    "hooks/useLoading": {
++      useLoading: (pending, type) => {
++        const ref = useRef({ pending, type });
++        return {
++          start: (nextType) => {
++            ref.current = { pending: true, type: nextType };
++          },
++          stop: () => {
++            ref.current.pending = false;
++          },
++          use: () => [ref.current.pending, ref.current.type],
++        };
++      },
++    },
++    "utils/status": {
++      RequestStatus: { ALL: "ALL" },
++      STATUS_FILTER_OPTIONS: ["ALL"],
++      getStatus: (row) => row.status.id,
++      getRequestStatusFilter: () => ({}),
++      getStatusLabel: (status) => status,
++    },
++  };
++  for (const name of [
++    "components/ChainLogo",
++    "components/Dropdown/Item",
++    "components/Dropdown/Menu",
++    "components/SearchBar",
++    "components/StatusIcon",
++    "./Card",
++    "./OutageNotice",
++  ])
++    dependencies[name] = { default: name };
++
++  const loadedModule = { exports: {} };
++  new vm.Script(
++    `(function(require, module, exports, setTimeout, clearTimeout) {\n${outputText}\n})`,
++    { filename },
++  ).runInThisContext()(
++    (name) => {
++      assert.ok(name in dependencies, `Unexpected Grid dependency: ${name}`);
++      return dependencies[name];
++    },
++    loadedModule,
++    loadedModule.exports,
++    (callback) => {
++      timers.set(++timerId, callback);
++      return timerId;
++    },
++    (id) => timers.delete(id),
++  );
++
++  function render() {
++    cursor = 0;
++    effects = [];
++    tree = loadedModule.exports.default();
++    for (const effect of effects) effect();
++    return tree;
++  }
++
++  function nodes(type, node = tree) {
++    if (Array.isArray(node))
++      return node.flatMap((child) => nodes(type, child ?? null));
++    if (!node || typeof node !== "object") return [];
++    return [
++      ...(node.type === type ? [node] : []),
++      ...nodes(type, node.props?.children ?? null),
++    ];
++  }
++
++  function text(node = tree) {
++    if (Array.isArray(node))
++      return node.map((child) => text(child ?? null)).join("");
++    if (!node || typeof node === "boolean") return "";
++    return typeof node === "object"
++      ? text(node.props?.children ?? null)
++      : String(node);
++  }
++
++  const flush = async () => {
++    await new Promise((resolve) => setImmediate(resolve));
++    render();
++  };
++
++  render();
++  return {
++    calls,
++    searchCalls,
++    flush,
++    text,
++    cards: () => nodes("./Card").map((node) => node.props.humanity.id),
++    more: () => nodes("button").find((node) => text(node) === "Load More"),
++    search: async (value) => {
++      nodes("components/SearchBar")[0].props.onSearch(value);
++      render();
++      const pendingTimers = [...timers.values()];
++      timers.clear();
++      for (const callback of pendingTimers) callback();
++      await flush();
++    },
++  };
++}
++
++test("Grid advances raw offsets independently of cross-chain enrichment", async () => {
++  const enrichedRows = Array.from({ length: 60 }, (_, index) =>
++    request(`enriched-${index}`),
++  );
++  const grid = setup({
++    initial: initialPage(enrichedRows, 48),
++    page: async ({ chainId, skip }) => ({
++      requests:
++        chainId === 1 && skip === 48 ? [request("next-primary-row")] : [],
++    }),
++  });
++  await grid.flush();
++  assert.equal(grid.cards().length, 12);
++  assert.ok(grid.more());
++  grid.more().props.onClick();
++  await grid.flush();
++  assert.equal(grid.calls.find((call) => call.chainId === 1).skip, 48);
++
++  grid.more().props.onClick();
++  await grid.flush();
++  assert.deepEqual(
++    grid.calls.filter((call) => call.chainId === 1).map((call) => call.skip),
++    [48, 49],
++  );
++});
++
++test("Grid can page past transfer artifacts even when no cards are visible", async () => {
++  const transferRows = Array.from({ length: 48 }, (_, index) =>
++    request(`transfer-${index}`, index % 2 ? "transferred" : "transferring"),
++  );
++  const grid = setup({
++    initial: initialPage(transferRows),
++    page: async ({ chainId, skip }) => ({
++      requests: chainId === 1 && skip === 48 ? [request("visible-v2")] : [],
++    }),
++  });
++  await grid.flush();
++  assert.deepEqual(grid.cards(), []);
++  assert.doesNotMatch(grid.text(), /No profiles found/);
++  assert.ok(grid.more(), "a full raw page must leave continuation available");
++  grid.more().props.onClick();
++  await grid.flush();
++  assert.deepEqual(grid.cards(), ["visible-v2"]);
++  assert.equal(grid.more(), undefined);
++});
++
++test("late initial data cannot overwrite a newer search or its offset", async () => {
++  const lateInitial = deferred();
++  const searchRows = Array.from({ length: 48 }, (_, index) =>
++    request(`matching-${index}`),
++  );
++  const grid = setup({
++    initial: lateInitial.promise,
++    page: async ({ chainId, where, skip }) => ({
++      requests:
++        chainId === 1 && where.and[1].search === "matching" && skip === 0
++          ? searchRows
++          : [],
++    }),
++  });
++  await grid.flush();
++  await grid.search("matching");
++  const visibleSearchRows = searchRows
++    .slice(0, 12)
++    .map((row) => row.humanity.id);
++  assert.deepEqual(grid.cards(), visibleSearchRows);
++
++  lateInitial.resolve(initialPage([request("stale-initial")], 7));
++  await grid.flush();
++  assert.deepEqual(grid.cards(), visibleSearchRows);
++  assert.ok(grid.more());
++  grid.more().props.onClick();
++  await grid.flush();
++  assert.deepEqual(
++    grid.calls.filter((call) => call.chainId === 1).map((call) => call.skip),
++    [0, 48],
++  );
++  assert.ok(!grid.cards().includes("stale-initial"));
++});
++
++test("Grid reuses name matches while paging and cancels them when the search changes", async () => {
++  const searchRows = Array.from({ length: 48 }, (_, index) =>
++    request(`matching-${index}`),
++  );
++  const grid = setup({
++    initial: initialPage([]),
++    page: async ({ chainId, skip }) => ({
++      requests: chainId === 1 && skip === 0 ? searchRows : [],
++    }),
++  });
++  await grid.flush();
++  await grid.search("matching");
++  assert.equal(grid.searchCalls.length, 1);
++  const originalSignal = grid.searchCalls[0].signal;
++  assert.equal(originalSignal.aborted, false);
++  grid.more().props.onClick();
++  await grid.flush();
++  assert.equal(grid.searchCalls.length, 1);
++
++  await grid.search("different");
++  assert.equal(originalSignal.aborted, true);
++  assert.deepEqual(
++    grid.searchCalls.map((call) => call.query),
++    ["matching", "different"],
++  );
++});
++
++test("a failed new name lookup clears unrelated results and shows a retryable error", async () => {
++  const grid = setup({
++    initial: initialPage([request("previous-list-result")]),
++    search: async () => {
++      throw new Error("Synthetic name lookup outage");
++    },
++  });
++  await grid.flush();
++  assert.deepEqual(grid.cards(), ["previous-list-result"]);
++
++  await grid.search("different-person");
++  assert.deepEqual(grid.cards(), []);
++  assert.match(grid.text(), /Unable to load profiles right now/);
++  assert.match(grid.text(), /Retry/);
++  assert.doesNotMatch(grid.text(), /No profiles found/);
++});
+diff --git a/tests/request-search.test.cjs b/tests/request-search.test.cjs
+new file mode 100644
+index 0000000000000000000000000000000000000000..61c375ef5d53e98b8b16affbb32859fe2d44fd1c
+--- /dev/null
++++ b/tests/request-search.test.cjs
+@@ -0,0 +1,400 @@
++const assert = require("node:assert/strict");
++const { readFileSync } = require("node:fs");
++const path = require("node:path");
++const test = require("node:test");
++const vm = require("node:vm");
++const ts = require("typescript");
++
++const sourceRoot = path.resolve(__dirname, "../src");
++const chains = [
++  { id: 1, name: "Ethereum" },
++  { id: 100, name: "Gnosis" },
++];
++const address = (number) => `0x${number.toString(16).padStart(40, "0")}`;
++
++function matches(record, where) {
++  return Object.entries(where ?? {}).every(([key, expected]) => {
++    if (key === "and") return expected.every((part) => matches(record, part));
++    if (key === "or") return expected.some((part) => matches(record, part));
++    if (key.endsWith("_")) return matches(record?.[key.slice(0, -1)], expected);
++    if (key.endsWith("_contains_nocase"))
++      return String(record?.[key.slice(0, -16)] ?? "")
++        .toLowerCase()
++        .includes(expected.toLowerCase());
++
++    const comparison = key.match(/^(.*)_(gte|lte|in)$/);
++    const value = record?.[comparison ? comparison[1] : key];
++    const scalar = value && typeof value === "object" ? value.id : value;
++    if (!comparison) return scalar === expected;
++    if (comparison[2] === "in") return expected.includes(scalar);
++    if (comparison[2] === "gte") return Number(scalar) >= Number(expected);
++    return Number(scalar) <= Number(expected);
++  });
++}
++
++function setup({ claimers = {}, requests = {}, respond } = {}) {
++  const calls = [];
++  const errors = [];
++  const modules = new Map();
++  const subgraph_url = {
++    1: "https://fixture.test/1",
++    100: "https://fixture.test/100",
++  };
++  const jsonResponse = (payload) => ({
++    ok: true,
++    status: 200,
++    json: async () => payload,
++  });
++  const fetchFixture = async (url, options) => {
++    const chainId = chains.find((chain) => subgraph_url[chain.id] === url)?.id;
++    assert.ok(chainId, "name lookup must use a configured chain endpoint");
++    const body = JSON.parse(options.body);
++    const call = {
++      chainId,
++      options,
++      variables: body.variables,
++      numberForChain:
++        calls.filter((previous) => previous.chainId === chainId).length + 1,
++    };
++    calls.push(call);
++    const custom = await respond?.(call);
++    if (custom !== undefined) return custom;
++
++    const { where, first } = body.variables;
++    const matching = (claimers[chainId] ?? [])
++      .filter((claimer) =>
++        claimer.name
++          .toLowerCase()
++          .includes(where.name_contains_nocase.toLowerCase()),
++      )
++      .filter((claimer) => !where.id_gt || claimer.id > where.id_gt)
++      .sort((a, b) => a.id.localeCompare(b.id))
++      .slice(0, first);
++    return jsonResponse({
++      data: { claimers: matching.map(({ id }) => ({ id })) },
++    });
++  };
++  const sdk = Object.fromEntries(
++    chains.map(({ id }) => [
++      id,
++      {
++        Requests: async ({ where, skip = 0, first }) => ({
++          requests: structuredClone(
++            (requests[id] ?? [])
++              .filter((row) => matches(row, where))
++              .slice(skip, skip + first),
++          ),
++        }),
++      },
++    ]),
++  );
++  const dependencies = {
++    "config/chains": {
++      supportedChains: chains,
++      legacyChain: chains[0],
++      getForeignChain: (id) => (id === 1 ? 100 : 1),
++      idToChain: (id) => chains.find((chain) => chain.id === id),
++    },
++    "config/subgraph": { subgraph_url, sdk },
++    react: { cache: (fn) => fn },
++    viem: {},
++    "./sanitizer": { sanitizeHeadRequests: async (_all, out) => out },
++  };
++  const localDependencies = {
++    "utils/requestSearch": "utils/requestSearch.ts",
++    "utils/requestVisibility": "utils/requestVisibility.ts",
++    "./chainQuery": "data/chainQuery.ts",
++  };
++
++  function load(relativePath) {
++    if (modules.has(relativePath)) return modules.get(relativePath).exports;
++    const filename = path.join(sourceRoot, relativePath);
++    const { outputText } = ts.transpileModule(readFileSync(filename, "utf8"), {
++      fileName: filename,
++      compilerOptions: {
++        module: ts.ModuleKind.CommonJS,
++        target: ts.ScriptTarget.ES2022,
++      },
++    });
++    const loadedModule = { exports: {} };
++    modules.set(relativePath, loadedModule);
++    const requireDependency = (name) => {
++      if (name in dependencies) return dependencies[name];
++      if (name in localDependencies) return load(localDependencies[name]);
++      throw new Error(`Unexpected name-search dependency: ${name}`);
++    };
++    const execute = new vm.Script(
++      `(function (require, module, exports, fetch, console) {\n${outputText}\n})`,
++      { filename },
++    ).runInThisContext();
++    execute(
++      requireDependency,
++      loadedModule,
++      loadedModule.exports,
++      fetchFixture,
++      {
++        error: (...args) => errors.push(args),
++      },
++    );
++    return loadedModule.exports;
++  }
++
++  return {
++    search: load("data/requestSearch.ts").getCrossChainRequestSearchFilter,
++    discovery: load("data/request.ts"),
++    SubgraphUnavailableError:
++      load("data/chainQuery.ts").SubgraphUnavailableError,
++    calls,
++    errors,
++    jsonResponse,
++  };
++}
++
++test("name lookup includes every match beyond two full 1000-row pages", async () => {
++  const many = Array.from({ length: 2005 }, (_, index) => ({
++    id: address(index + 1),
++    name: "Alice Example",
++  }));
++  const extra = { id: address(5000), name: "ALICE Other" };
++  const { search, calls } = setup({
++    claimers: {
++      1: [...many, { id: address(6000), name: "Unrelated" }],
++      100: [many[0], extra],
++    },
++  });
++  const result = await search("  Alice  ");
++  const matchedIds = [...many, extra].filter(({ id }) =>
++    matches({ claimer: { id, name: "" } }, result.where),
++  );
++
++  assert.equal(matchedIds.length, 2006);
++  assert.deepEqual(result.failedChainIds, []);
++  assert.equal(
++    matches({ claimer: { id: address(6000), name: "" } }, result.where),
++    false,
++  );
++  assert.equal(calls.filter((call) => call.chainId === 1).length, 3);
++  assert.deepEqual(
++    calls
++      .filter((call) => call.chainId === 1)
++      .map((call) => call.variables.where.id_gt),
++    [undefined, address(1000), address(2000)],
++  );
++  assert.ok(
++    calls.every(
++      (call) => call.variables.where.name_contains_nocase === "Alice",
++    ),
++  );
++});
++
++test("a blank-name bridge matches its source-chain name while discovery still hides V1-only requests", async () => {
++  const bridgeWallet = address(1);
++  const legacyOnlyWallet = address(2);
++  const candidates = [
++    { id: "bridge", index: "-100", claimer: { id: bridgeWallet, name: "" } },
++    {
++      id: "legacy-only",
++      index: "-1",
++      claimer: { id: legacyOnlyWallet, name: "" },
++    },
++    {
++      id: "native-name",
++      index: "0",
++      claimer: { id: address(3), name: "Alice New" },
++    },
++    { id: "unrelated", index: "0", claimer: { id: address(4), name: "Other" } },
++  ];
++  const { search, discovery } = setup({
++    claimers: {
++      1: [
++        { id: bridgeWallet, name: "Alice Source" },
++        { id: legacyOnlyWallet, name: "Alice Legacy" },
++      ],
++    },
++    requests: { 100: candidates },
++  });
++  const filter = await search("Alice");
++  const result = await discovery.getRequestsLoadingPromises(
++    100,
++    filter.where,
++    0,
++  );
++
++  assert.deepEqual(
++    result.requests.map((row) => row.id),
++    ["bridge", "native-name"],
++  );
++});
++
++test("empty, wallet-address and Humanity-ID searches bypass name lookup", async () => {
++  const { search, calls } = setup();
++  const uppercase = address(0xabcdef).toUpperCase().replace("0X", "0x");
++  for (const [query, expected] of [
++    ["", {}],
++    ["   ", {}],
++    [` ${uppercase} `, { claimer: address(0xabcdef) }],
++    [uppercase.slice(2), { humanity_: { id: address(0xabcdef) } }],
++  ]) {
++    assert.deepEqual(await search(query), {
++      where: expected,
++      failedChainIds: [],
++    });
++  }
++  assert.deepEqual(calls, []);
++});
++
++test("zero cross-chain name matches retain the original local-name filter", async () => {
++  const { search } = setup();
++  const result = await search("Alice");
++  assert.deepEqual(result.failedChainIds, []);
++  assert.equal(
++    matches({ claimer: { id: address(1), name: "alice local" } }, result.where),
++    true,
++  );
++  assert.equal(
++    matches({ claimer: { id: address(1), name: "Bob" } }, result.where),
++    false,
++  );
++});
++
++test("one unavailable chain preserves known matches and reports incomplete lookup", async () => {
++  const { search } = setup({
++    claimers: { 100: [{ id: address(9), name: "Alice" }] },
++    respond: ({ chainId }) => {
++      if (chainId === 1) throw new Error("Fixture network failure");
++    },
++  });
++  const result = await search("Alice");
++  assert.deepEqual(result.failedChainIds, [1]);
++  assert.equal(
++    matches({ claimer: { id: address(9), name: "" } }, result.where),
++    true,
++  );
++  assert.equal(
++    matches(
++      { claimer: { id: address(10), name: "Alice local" } },
++      result.where,
++    ),
++    true,
++  );
++});
++
++test("all name-lookup outages reject instead of silently returning incomplete search results", async () => {
++  const { search, SubgraphUnavailableError } = setup({
++    respond: () => {
++      throw new Error("Fixture network failure");
++    },
++  });
++  await assert.rejects(search("Alice"), (error) => {
++    assert.ok(error instanceof SubgraphUnavailableError);
++    assert.equal(error.reasons.length, 2);
++    return true;
++  });
++});
++
++test("malformed or GraphQL-error responses are reported as failed lookup chains", async (t) => {
++  const cases = [
++    ["HTTP error", { ok: false, status: 503 }],
++    [
++      "GraphQL error",
++      { errors: [{ message: "Indexer unavailable" }], data: { claimers: [] } },
++    ],
++    ["missing list", { data: {} }],
++    ["wrong list type", { data: { claimers: {} } }],
++    ["invalid address", { data: { claimers: [{ id: "0x123" }] } }],
++    ["null entry", { data: { claimers: [null] } }],
++    [
++      "descending IDs",
++      { data: { claimers: [{ id: address(2) }, { id: address(1) }] } },
++    ],
++  ];
++  for (const [name, payload] of cases) {
++    await t.test(name, async () => {
++      const { search } = setup({
++        respond: ({ chainId }) => {
++          if (chainId !== 1) return;
++          return name === "HTTP error"
++            ? payload
++            : { ok: true, status: 200, json: async () => payload };
++        },
++      });
++      const result = await search("Alice");
++      assert.deepEqual(result.failedChainIds, [1]);
++      assert.equal(
++        matches({ claimer: { id: address(1), name: "" } }, result.where),
++        false,
++      );
++    });
++  }
++});
++
++test("a repeated full page fails promptly without trusting a truncated set of names", async () => {
++  const repeatedPage = Array.from({ length: 1000 }, (_, index) => ({
++    id: address(index + 1),
++  }));
++  const { search, calls } = setup({
++    claimers: { 100: [{ id: address(5000), name: "Alice" }] },
++    respond: ({ chainId, numberForChain }) => {
++      if (chainId !== 1) return;
++      if (numberForChain > 3)
++        throw new Error("Fixture stopped a non-advancing loop");
++      return {
++        ok: true,
++        status: 200,
++        json: async () => ({ data: { claimers: repeatedPage } }),
++      };
++    },
++  });
++  const result = await search("Alice");
++
++  assert.equal(calls.filter((call) => call.chainId === 1).length, 2);
++  assert.deepEqual(result.failedChainIds, [1]);
++  assert.equal(
++    matches({ claimer: { id: address(5000), name: "" } }, result.where),
++    true,
++  );
++  assert.equal(
++    matches({ claimer: { id: address(1), name: "" } }, result.where),
++    false,
++  );
++});
++
++test("a pre-aborted search performs no requests and preserves the cancellation reason", async () => {
++  const controller = new AbortController();
++  const reason = new Error("Search superseded");
++  controller.abort(reason);
++  const { search, calls, errors } = setup();
++
++  await assert.rejects(
++    search("Alice", controller.signal),
++    (error) => error === reason,
++  );
++  assert.deepEqual(calls, []);
++  assert.deepEqual(errors, []);
++});
++
++test("cancellation during lookup aborts both chains without becoming an outage result", async () => {
++  const controller = new AbortController();
++  const reason = new Error("New search replaced the previous one");
++  let started = 0;
++  const { search, calls, errors } = setup({
++    respond: ({ options }) =>
++      new Promise((_resolve, reject) => {
++        assert.equal(options.signal, controller.signal);
++        options.signal.addEventListener(
++          "abort",
++          () => reject(options.signal.reason),
++          { once: true },
++        );
++        started += 1;
++        if (started === 2) queueMicrotask(() => controller.abort(reason));
++      }),
++  });
++
++  await assert.rejects(
++    search("Alice", controller.signal),
++    (error) => error === reason,
++  );
++  assert.equal(calls.length, 2);
++  assert.deepEqual(errors, []);
++});
